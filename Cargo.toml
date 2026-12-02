@@ -1,0 +1,31 @@
+[package]
+name = "research-swarm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+description = "Bounded-memory OpenAlex citation graph builder and explorer"
+
+[dependencies]
+anyhow = "1"
+arrow-array = "60"
+arrow-schema = "60"
+bytemuck = "1"
+clap = { version = "4", features = ["derive"] }
+fs2 = "0.4"
+memmap2 = "0.9"
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd", "flate2-zlib-rs", "lz4", "brotli"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
