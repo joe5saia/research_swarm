@@ -2,8 +2,10 @@
 pub mod build;
 pub mod graph;
 pub mod ingest;
+pub mod rank;
 mod sort;
 mod storage;
+pub mod titles;
 
 use anyhow::{Result, ensure};
 

@@ -104,7 +104,7 @@ pub struct FetchResult {
     pub counts: RowCounts,
 }
 
-fn client() -> Result<Client> {
+pub(crate) fn client() -> Result<Client> {
     Ok(Client::builder()
         .user_agent(concat!("research-swarm/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(20))
@@ -112,7 +112,7 @@ fn client() -> Result<Client> {
         .build()?)
 }
 
-fn request(build: impl Fn() -> RequestBuilder) -> Result<Response> {
+pub(crate) fn request(build: impl Fn() -> RequestBuilder) -> Result<Response> {
     for attempt in 0..5 {
         let result = build().send();
         match result {

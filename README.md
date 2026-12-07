@@ -8,13 +8,15 @@ and reference-only stubs remain in the graph.
 The tool imports topology, not titles, abstracts, PDFs, or the mutable review and
 reading-agent system proposed in [DESIGN.md](DESIGN.md). Supply **OpenAlex work
 IDs**, numeric suffixes, or OpenAlex work URLs at query boundaries; dense `u32`
-IDs are valid only within one generation. DOI/title resolution is not included.
+IDs are valid only within one generation. DOI/title resolution is not included;
+the optional `titles` command looks up the year and title of works already named
+by ID.
 
 ## Build and check
 
 Use the pinned Rust toolchain in `rust-toolchain.toml` with rustup, or
 `mise exec rust@1.98.1 -- <command>` with mise. No AWS credentials, DuckDB, Python,
-or other runtime services are required.
+or other runtime services are required. Only `titles` needs an OpenAlex API key.
 
 ```sh
 cargo build --release --locked
@@ -226,6 +228,72 @@ Direction matters: `--direction references --depth 1000` instead reaches nine
 vertices and eight internal edges, with 25,268 incoming boundary edges and zero
 outgoing boundary edges. The seed itself has 22,924 citers and eight references
 in this snapshot. These are snapshot topology counts, not live API citation totals.
+
+### Rank the works around seed papers
+
+```sh
+target/release/research-swarm rank "$graph" \
+  --seeds W1989535774,W1980412904 \
+  --sort cocitation-share --min-cocitations 60 --limit 300 > ranked.tsv
+```
+
+`rank` reads the seeds' citers and references, then tallies every work two hops
+away. It needs no network access and writes one TSV row per candidate:
+
+| Column | Meaning |
+| --- | --- |
+| `id`, `seed`, `has_source_row` | The work, whether it is a seed, and whether the snapshot has its row. A stub's bibliography is unknown, not empty. |
+| `citers`, `references` | Snapshot-wide in-degree and out-degree. |
+| `cocitations` | Distinct citers of **any** seed that also cite this work. |
+| `cocitation_share` | `cocitations / citers`: how much of the work's citation record comes from the seeds' citers. |
+| `coupling` | Distinct references of any seed that this work also cites (bibliographic coupling). |
+| `coupling_share` | `coupling / references`. |
+| `cites_seeds`, `cited_by_seeds` | Comma-separated seeds this work cites, or is cited by; empty if none. |
+| `cocitations_W…`, `coupling_W…` | The same two counts against each seed alone, in seed order. |
+
+A work citing several seeds counts once in the totals and once in each of those
+seeds' columns, so the per-seed columns do not sum to the totals. Seeds appear
+as rows too; their per-seed columns give the overlap between seeds. Works with
+both counts zero, including an isolated seed, have no row.
+
+`--sort` takes `cocitations` (the default), `cocitation-share`, `coupling`, or
+`coupling-share`, all descending; ties fall back to the raw counts and then
+ascending ID. Raw co-citation favours works everyone cites; the share favours
+works cited mostly by this literature, and is 1.0 for a work with one citer, so
+pair it with `--min-cocitations`. `--min-cocitations` and `--min-coupling`
+default to zero and both must hold. Co-citation cannot find recent works that
+nobody cites yet; coupling can, but only when the seeds have matched references.
+
+The counts depend on the seeds: a strand with no citation path to them does not
+appear, and a working paper and its journal version are separate works, so pass
+both. `--memory-mib` bounds an estimate of working memory made before tallying,
+as in `analyze`.
+
+On the completed snapshot, three economics seeds (8,771 distinct citers, 173
+distinct references) gave 326,566 candidates in about 30 seconds on a 2-vCPU
+machine with 4 GB of RAM, where the graph does not fit in the page cache. Peak
+RSS was 3.0 GB, nearly all of it mapped graph pages. Fourteen sampled rows
+matched an independent set computation on every column. On a 264,369-vertex
+graph built from live-API rows, all 262,912 rows matched.
+
+The snapshot can hold several records for one paper that the live API has since
+merged. They show up as high-share candidates that `titles` cannot label, and
+their citers are missing from the seed's counts unless they are seeds too.
+
+### Add years and titles
+
+```sh
+OPENALEX_API_KEY=... target/release/research-swarm titles < ranked.tsv > titled.tsv
+```
+
+`titles` copies TSV from stdin whose first column is a work ID and appends
+`publication_year` and `title` from the live OpenAlex API. It is the only
+command that sends the key, as an `Authorization` header and never in the URL.
+Every 100 distinct works cost one list request ($0.0001 of the free $1 daily
+budget), so inputs over `--max-rows` (default 1,000) are refused before any
+request. A work the API does not return keeps empty columns; stderr reports the
+matched count. Live metadata is not pinned to the snapshot release: records
+merged or deleted since the snapshot are not returned.
 
 ## Storage and construction contracts
 

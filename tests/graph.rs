@@ -3,13 +3,16 @@ use research_swarm::{
     build::{self, BuildOptions, RowWriter},
     graph::{Direction, Graph},
     parse_work_id,
+    rank::{self, Candidate, Order, SeedCounts},
 };
 use serde_json::json;
 use std::{
     collections::{BTreeSet, VecDeque},
     fs,
+    io::{Read, Write},
+    net::TcpListener,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 fn options() -> BuildOptions {
@@ -422,6 +425,130 @@ fn randomized_graph_and_bfs_match_independent_set_oracle() -> Result<()> {
             visited.into_iter().collect::<Vec<_>>()
         );
     }
+    // Ranking counts are set intersections; recompute each from the edge set.
+    let cites = |from: u64, to: u64| oracle.contains(&(from, to));
+    let count = |keep: &dyn Fn(u64) -> bool| (1..=n).filter(|&x| keep(x)).count() as u32;
+    // Seeds with a common citer and a common reference: a union that counted
+    // such a neighbor once per seed would inflate the totals.
+    let seeds = (1..=n)
+        .flat_map(|a| (a + 1..=n).map(move |b| [a, b]))
+        .find(|&[a, b]| {
+            count(&|x| cites(x, a) && cites(x, b)) > 0 && count(&|x| cites(a, x) && cites(b, x)) > 0
+        })
+        .expect("two works sharing a citer and a reference");
+    let mut ranking = rank::rank(&graph, &[seeds[0], seeds[1], seeds[0]], 1 << 20)?;
+    assert_eq!(ranking.seeds, seeds);
+    let mut expected = Vec::new();
+    for work in 1..=n {
+        let cocited =
+            |with: &[u64]| count(&|x| cites(x, work) && with.iter().any(|&seed| cites(x, seed)));
+        let coupled =
+            |with: &[u64]| count(&|x| cites(work, x) && with.iter().any(|&seed| cites(seed, x)));
+        if cocited(&seeds) + coupled(&seeds) > 0 {
+            expected.push(Candidate {
+                id: work,
+                is_seed: seeds.contains(&work),
+                has_source_row: true,
+                citers: count(&|x| cites(x, work)),
+                references: count(&|x| cites(work, x)),
+                cocitations: cocited(&seeds),
+                coupling: coupled(&seeds),
+                per_seed: seeds
+                    .iter()
+                    .map(|&seed| SeedCounts {
+                        cocitations: cocited(&[seed]),
+                        coupling: coupled(&[seed]),
+                        cites_seed: cites(work, seed),
+                        cited_by_seed: cites(seed, work),
+                    })
+                    .collect(),
+            });
+        }
+    }
+    assert!(expected.len() > 20 && expected.iter().any(|c| c.cocitations == 0));
+    assert_eq!(ranking.candidates, expected);
+    let [a, b] = seeds;
+    assert_eq!(
+        ranking.seed_citers as u32,
+        count(&|x| cites(x, a) || cites(x, b))
+    );
+    assert_eq!(
+        ranking.seed_references as u32,
+        count(&|x| cites(a, x) || cites(b, x))
+    );
+    rank::sort(&mut ranking.candidates, Order::CocitationShare);
+    assert!(ranking.candidates.windows(2).all(|pair| {
+        u64::from(pair[0].cocitations) * u64::from(pair[1].citers)
+            >= u64::from(pair[1].cocitations) * u64::from(pair[0].citers)
+    }));
+    assert!(rank::rank(&graph, &seeds, 1).is_err());
+    assert!(rank::rank(&graph, &[a, n + 1], 1 << 20).is_err());
+    assert!(rank::rank(&graph, &[], 1 << 20).is_err());
+    Ok(())
+}
+
+#[test]
+fn rank_counts_a_citer_of_two_seeds_once_and_skips_unreached_works() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let graph = example(root.path())?;
+    // Edges: 1→2, 1→3, 2→3, 3→1, 4→3. Seeds 2 and 3 are cited by {1, 2, 4},
+    // work 1 citing both, and cite {1, 3}; isolated work 5 is never reached.
+    let ranking = rank::rank(&graph, &[2, 3], 1 << 20)?;
+    assert_eq!((ranking.seed_citers, ranking.seed_references), (3, 2));
+    let seed = |cocitations, coupling, cites_seed, cited_by_seed| SeedCounts {
+        cocitations,
+        coupling,
+        cites_seed,
+        cited_by_seed,
+    };
+    let work =
+        |id, citers, references, cocitations, coupling, per_seed: [SeedCounts; 2]| Candidate {
+            id,
+            is_seed: id == 2 || id == 3,
+            has_source_row: true,
+            citers,
+            references,
+            cocitations,
+            coupling,
+            per_seed: per_seed.to_vec(),
+        };
+    assert_eq!(
+        ranking.candidates,
+        [
+            work(
+                1,
+                1,
+                2,
+                0,
+                1,
+                [seed(0, 1, true, false), seed(0, 0, true, true)]
+            ),
+            work(
+                2,
+                1,
+                1,
+                1,
+                1,
+                [seed(1, 1, false, false), seed(1, 0, true, false)]
+            ),
+            work(
+                3,
+                3,
+                1,
+                3,
+                1,
+                [seed(1, 0, false, true), seed(3, 1, false, false)]
+            ),
+            work(
+                4,
+                0,
+                1,
+                0,
+                1,
+                [seed(0, 1, false, false), seed(0, 0, true, false)]
+            ),
+        ]
+    );
     Ok(())
 }
 
@@ -508,6 +635,178 @@ fn cli_extract_pagination_and_cap_failure() -> Result<()> {
     let saved = Graph::open(root.path().join("subgraph"))?;
     assert_eq!((saved.manifest().vertices, saved.manifest().edges), (4, 4));
     saved.validate()?;
+    Ok(())
+}
+
+#[test]
+fn cli_rank_orders_by_count_or_share_and_applies_floors() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    // Seed 1 is cited by 3, 10, 11, 12. Work 2 is cited by three of them and
+    // five outsiders; work 3 only by two of them. Work 30 shares reference 4.
+    let path = rows(
+        &root.path().join("input.rows"),
+        &[
+            (1, &[4]),
+            (2, &[]),
+            (3, &[1]),
+            (10, &[1, 2, 3]),
+            (11, &[1, 2, 3]),
+            (12, &[1, 2]),
+            (20, &[2]),
+            (21, &[2]),
+            (22, &[2]),
+            (23, &[2]),
+            (24, &[2]),
+            (30, &[4]),
+        ],
+    )?;
+    let store = root.path().join("graph");
+    // Work 2 has eight citers, more than the shared fixture's shard edge limit.
+    let wide = BuildOptions {
+        shard_edges: 8,
+        ..options()
+    };
+    build::build(
+        &[path],
+        &store,
+        &root.path().join("scratch"),
+        &wide,
+        json!(null),
+    )?;
+    let run = |extra: &[&str]| -> Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_research-swarm"))
+            .args([
+                "rank",
+                store.to_str().unwrap(),
+                "--seeds",
+                "W1",
+                "--memory-mib",
+                "1",
+            ])
+            .args(extra)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    assert_eq!(
+        run(&[])?,
+        "id\tseed\thas_source_row\tciters\treferences\tcocitations\tcocitation_share\tcoupling\tcoupling_share\tcites_seeds\tcited_by_seeds\tcocitations_W1\tcoupling_W1\n\
+         W1\ttrue\ttrue\t4\t1\t4\t1.0000\t1\t1.0000\t\t\t4\t1\n\
+         W2\tfalse\ttrue\t8\t0\t3\t0.3750\t0\t0.0000\t\t\t3\t0\n\
+         W3\tfalse\ttrue\t2\t1\t2\t1.0000\t0\t0.0000\tW1\t\t2\t0\n\
+         W30\tfalse\ttrue\t0\t1\t0\t0.0000\t1\t1.0000\t\t\t0\t1\n"
+    );
+    let ids = |text: String| -> Vec<String> {
+        let rows = text.lines().skip(1);
+        rows.map(|row| row.split('\t').next().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        ids(run(&["--sort", "cocitation-share"])?),
+        ["W1", "W3", "W2", "W30"]
+    );
+    assert_eq!(
+        ids(run(&["--sort", "coupling"])?),
+        ["W1", "W30", "W2", "W3"]
+    );
+    assert_eq!(
+        ids(run(&[
+            "--sort",
+            "cocitation-share",
+            "--min-cocitations",
+            "3"
+        ])?),
+        ["W1", "W2"]
+    );
+    assert_eq!(ids(run(&["--min-coupling", "1", "--limit", "1"])?), ["W1"]);
+    let unknown = Command::new(env!("CARGO_BIN_EXE_research-swarm"))
+        .args(["rank", store.to_str().unwrap(), "--seeds", "W1,W99"])
+        .output()?;
+    assert!(!unknown.status.success() && unknown.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn cli_titles_appends_columns_and_sends_key_only_as_header() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let server = std::thread::spawn(move || -> std::io::Result<String> {
+        let (mut stream, _) = listener.accept()?;
+        let mut request = Vec::new();
+        let mut byte = [0];
+        while !request.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte)?;
+            request.push(byte[0]);
+        }
+        let body = r#"{"results": [
+            {"id": "https://openalex.org/W3", "title": "Forced\tto be\n Rich?", "publication_year": 2010},
+            {"id": "https://openalex.org/W1", "title": null, "publication_year": null}
+        ]}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )?;
+        Ok(String::from_utf8_lossy(&request).into_owned())
+    });
+    let run = |input: &str, args: &[&str], key: Option<&str>| -> Result<std::process::Output> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_research-swarm"));
+        command
+            .arg("titles")
+            .args(args)
+            .env_remove("OPENALEX_API_KEY");
+        if let Some(key) = key {
+            command.env("OPENALEX_API_KEY", key);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(input.as_bytes())?;
+        Ok(child.wait_with_output()?)
+    };
+    let input = "id\tcocitations\nW3\t9\nW2\t5\nhttps://openalex.org/W1\t4\nW3\t1\n";
+    // Neither failure may reach the network: the URL has no listener.
+    let closed = ["--api-url", "http://127.0.0.1:1"];
+    let no_key = run(input, &closed, None)?;
+    assert!(!no_key.status.success() && no_key.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&no_key.stderr).contains("OPENALEX_API_KEY"));
+    let too_many = run(
+        input,
+        &[&closed[..], &["--max-rows", "3"]].concat(),
+        Some("k"),
+    )?;
+    assert!(!too_many.status.success() && too_many.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&too_many.stderr).contains("more than 3 rows"));
+
+    let output = run(input, &["--api-url", &url], Some("secret-test-key"))?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)?,
+        "id\tcocitations\tpublication_year\ttitle\n\
+         W3\t9\t2010\tForced to be Rich?\n\
+         W2\t5\t\t\n\
+         https://openalex.org/W1\t4\t\t\n\
+         W3\t1\t2010\tForced to be Rich?\n"
+    );
+    let request = server.join().unwrap()?;
+    let (target, headers) = request.split_once("\r\n").unwrap();
+    assert!(target.contains("openalex_id%3AW1%7CW2%7CW3"), "{target}");
+    assert!(!target.contains("secret-test-key"));
+    assert!(
+        headers
+            .to_ascii_lowercase()
+            .contains("authorization: bearer secret-test-key")
+    );
     Ok(())
 }
 

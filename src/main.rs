@@ -5,6 +5,8 @@ use research_swarm::{
     graph::{Direction, Graph},
     ingest::{self, FetchOptions},
     parse_work_id,
+    rank::{self, Order},
+    titles,
 };
 use std::{
     fs,
@@ -144,6 +146,51 @@ enum Command {
     },
     /// Stream external-ID directed edge pairs as TSV to stdout.
     Export { graph: PathBuf },
+    /// Rank works near seed papers by co-citation and shared references, as TSV.
+    Rank {
+        graph: PathBuf,
+        #[arg(long, value_delimiter = ',')]
+        seeds: Vec<String>,
+        /// One OpenAlex work ID or URL per line; blank lines and # comments allowed.
+        #[arg(long)]
+        seeds_file: Option<PathBuf>,
+        #[arg(long, value_enum, default_value = "cocitations")]
+        sort: Order,
+        /// Omit works that fewer than this many citers of the seeds also cite.
+        #[arg(long, default_value_t = 0)]
+        min_cocitations: u32,
+        /// Omit works that cite fewer than this many of the seeds' references.
+        #[arg(long, default_value_t = 0)]
+        min_coupling: u32,
+        /// Print only the first N rows after filtering and sorting.
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long, default_value_t = 5120)]
+        memory_mib: usize,
+    },
+    /// Append publication_year and title columns to TSV on stdin whose first
+    /// column is a work ID, using the OpenAlex API and $OPENALEX_API_KEY.
+    Titles {
+        /// Refuse larger inputs; every 100 distinct works cost one $0.0001 request.
+        #[arg(long, default_value_t = 1000)]
+        max_rows: usize,
+        #[arg(long, hide = true, default_value = "https://api.openalex.org")]
+        api_url: String,
+    },
+}
+
+/// Seeds from --seeds followed by the non-comment lines of --seeds-file.
+fn seed_ids(mut seeds: Vec<String>, seeds_file: Option<PathBuf>) -> Result<Vec<u64>> {
+    if let Some(path) = seeds_file {
+        for line in io::BufReader::new(fs::File::open(path)?).lines() {
+            let line = line?;
+            let line = line.split('#').next().unwrap().trim();
+            if !line.is_empty() {
+                seeds.push(line.to_owned());
+            }
+        }
+    }
+    seeds.iter().map(|s| parse_work_id(s)).collect()
 }
 
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
@@ -314,7 +361,7 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Extract {
             graph,
-            mut seeds,
+            seeds,
             seeds_file,
             direction,
             depth,
@@ -323,19 +370,7 @@ fn run(cli: Cli) -> Result<()> {
             store,
             resources,
         } => {
-            if let Some(path) = seeds_file {
-                for line in io::BufReader::new(fs::File::open(path)?).lines() {
-                    let line = line?;
-                    let line = line.split('#').next().unwrap().trim();
-                    if !line.is_empty() {
-                        seeds.push(line.to_owned());
-                    }
-                }
-            }
-            let seeds = seeds
-                .iter()
-                .map(|s| parse_work_id(s))
-                .collect::<Result<Vec<_>>>()?;
+            let seeds = seed_ids(seeds, seeds_file)?;
             let graph = Graph::open(graph)?;
             let neighborhood = graph.neighborhood(&seeds, direction, depth, max_nodes)?;
             ensure!(
@@ -370,6 +405,98 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
             output.flush()?;
+            Ok(())
+        }
+        Command::Rank {
+            graph,
+            seeds,
+            seeds_file,
+            sort,
+            min_cocitations,
+            min_coupling,
+            limit,
+            memory_mib,
+        } => {
+            let seeds = seed_ids(seeds, seeds_file)?;
+            let graph = Graph::open(graph)?;
+            let mut ranking = rank::rank(
+                &graph,
+                &seeds,
+                memory_mib
+                    .checked_mul(1024 * 1024)
+                    .context("memory limit overflow")?,
+            )?;
+            let candidates = ranking.candidates.len();
+            ranking
+                .candidates
+                .retain(|c| c.cocitations >= min_cocitations && c.coupling >= min_coupling);
+            rank::sort(&mut ranking.candidates, sort);
+            let rows = limit.map_or(ranking.candidates.len(), |n| {
+                n.min(ranking.candidates.len())
+            });
+            eprintln!(
+                "stage=rank candidates={candidates} after_filters={} rows={rows}",
+                ranking.candidates.len()
+            );
+            let mut output = io::BufWriter::new(io::stdout().lock());
+            write!(
+                output,
+                "id\tseed\thas_source_row\tciters\treferences\tcocitations\tcocitation_share\tcoupling\tcoupling_share\tcites_seeds\tcited_by_seeds"
+            )?;
+            for seed in &ranking.seeds {
+                write!(output, "\tcocitations_W{seed}\tcoupling_W{seed}")?;
+            }
+            writeln!(output)?;
+            for c in &ranking.candidates[..rows] {
+                let linked = |pick: fn(&rank::SeedCounts) -> bool| {
+                    let seeds = ranking.seeds.iter().zip(&c.per_seed);
+                    let ids: Vec<_> = seeds
+                        .filter(|(_, s)| pick(s))
+                        .map(|(id, _)| format!("W{id}"))
+                        .collect();
+                    ids.join(",")
+                };
+                write!(
+                    output,
+                    "W{}\t{}\t{}\t{}\t{}\t{}\t{:.4}\t{}\t{:.4}\t{}\t{}",
+                    c.id,
+                    c.is_seed,
+                    c.has_source_row,
+                    c.citers,
+                    c.references,
+                    c.cocitations,
+                    c.cocitation_share(),
+                    c.coupling,
+                    c.coupling_share(),
+                    linked(|s| s.cites_seed),
+                    linked(|s| s.cited_by_seed),
+                )?;
+                for seed in &c.per_seed {
+                    write!(output, "\t{}\t{}", seed.cocitations, seed.coupling)?;
+                }
+                writeln!(output)?;
+            }
+            output.flush()?;
+            Ok(())
+        }
+        Command::Titles { max_rows, api_url } => {
+            let key = std::env::var("OPENALEX_API_KEY")
+                .ok()
+                .filter(|key| !key.is_empty())
+                .context(
+                    "set OPENALEX_API_KEY to a free key from https://openalex.org/settings/api",
+                )?;
+            let summary = titles::annotate(
+                io::stdin().lock(),
+                io::BufWriter::new(io::stdout().lock()),
+                &api_url,
+                &key,
+                max_rows,
+            )?;
+            eprintln!(
+                "stage=titles rows={} matched={} requests={}",
+                summary.rows, summary.matched, summary.requests
+            );
             Ok(())
         }
     }
