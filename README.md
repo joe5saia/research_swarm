@@ -134,6 +134,34 @@ to save disk, but then cached-download resume is no longer available. Keep the
 manifest and object inventory for provenance. The served graph is self-contained
 and does not require the cache or scratch directory.
 
+### Keep a copy in object storage
+
+```sh
+./scripts/remote-graph.sh push    # on the machine that built the graph
+./scripts/remote-graph.sh fetch   # anywhere else
+```
+
+Both take the store as an optional argument and default to the `graph`
+directory under the default data directory. They need `rclone`, `jq`, and
+`sha256sum`. `push` uploads the generation that `CURRENT` names, then the
+pointer. `fetch` downloads that generation beside the store's `generations`
+directory, checks every file against the SHA-256 digests in its
+`manifest.json`, and only then moves it into place and writes `CURRENT`. A
+failed or interrupted fetch publishes nothing; rerun it to resume file by file.
+It refuses to start without enough free space. It does not run `validate`.
+
+The remote is any rclone path in `RESEARCH_SWARM_REMOTE`; the default is
+`r2:research-swarm-openalex/graph`, a private Cloudflare R2 bucket. Either
+configure an rclone remote named `r2`, or set `R2_ACCOUNT_ID`,
+`R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY` in the environment. A read-only
+key is enough for `fetch`. Set `RESEARCH_SWARM_GENERATION` to fetch a generation
+other than the remote's current one. Neither command deletes anything: remove
+old remote generations yourself with `rclone purge`.
+
+For the completed snapshot (1,959 files, 32,582,574,731 bytes), `push` from the
+build machine took 37 minutes at about 14.5 MB/s, and `fetch` onto a 2-vCPU
+cloud machine took 342 seconds including the checksum pass.
+
 For separate acquisition and construction, use `fetch`, `project`, and `build`:
 
 ```sh

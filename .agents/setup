@@ -22,6 +22,16 @@ install_rustup() {
 		sh -s -- -y --no-modify-path --profile minimal --default-toolchain none
 }
 
+# scripts/remote-graph.sh copies graph generations with rclone. Debian's
+# package predates current Cloudflare R2 support, so use the upstream installer.
+install_rclone() {
+	if command -v rclone >/dev/null; then
+		echo "rclone already installed"
+		return
+	fi
+	curl -fsSL https://rclone.org/install.sh | sudo bash
+}
+
 persist_cargo_path() {
 	local marker="# research-swarm: rustup cargo env"
 	local rc
@@ -34,6 +44,7 @@ persist_cargo_path() {
 
 step "install rustup" install_rustup
 step "persist cargo PATH" persist_cargo_path
+step "install rclone" install_rclone
 # The installer cannot update this running script's environment.
 # shellcheck disable=SC1091
 source "$HOME/.cargo/env"
